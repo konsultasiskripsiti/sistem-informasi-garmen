@@ -47,6 +47,17 @@
             vertical-align: bottom;
         }
 
+        .header .logo {
+            padding-right: 14px;
+            vertical-align: middle;
+            width: 1%;
+        }
+
+        .header .logo img {
+            display: block;
+            height: 46px;
+        }
+
         .title {
             color: #111827;
             font-size: 17px;
@@ -142,6 +153,11 @@
 <body>
     <table class="header">
         <tr>
+            @if (! empty($logoPath))
+                <td class="logo">
+                    <img src="{{ $logoPath }}" alt="Logo">
+                </td>
+            @endif
             <td>
                 <div class="title">{{ $title }}</div>
                 <div class="subtitle">{{ __('app.reports.period') }}: {{ $period }}</div>

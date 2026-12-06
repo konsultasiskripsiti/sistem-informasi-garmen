@@ -252,12 +252,16 @@ class ReportBuilder
         $title = $report['reportLabel'] ?: __('app.reports.title');
         $period = self::periodLabel($report);
 
+        // Logo versi PNG: dompdf tidak bisa merender mask/filter pada logo.svg.
+        $logoPath = public_path('images/logo/logo-report.png');
+
         $pdf = Pdf::loadView('admin.reports.pdf', [
             ...$report,
             'title' => $title,
             'period' => $period,
             'printedBy' => $printedBy,
             'printedAt' => now(),
+            'logoPath' => is_file($logoPath) ? $logoPath : null,
         ])
             ->setPaper('a4', 'landscape')
             ->setOption('isFontSubsettingEnabled', true);
