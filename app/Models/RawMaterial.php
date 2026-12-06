@@ -49,4 +49,20 @@ class RawMaterial extends Model
     {
         return $this->hasMany(RawMaterialStockOpname::class);
     }
+
+    /**
+     * Alasan bahan baku ini tidak boleh dihapus, atau null kalau boleh.
+     */
+    public function deletionBlockedReason(): ?string
+    {
+        if ($this->products()->exists()) {
+            return "Bahan baku {$this->name} masih dipakai di resep product, jadi tidak dapat dihapus.";
+        }
+
+        if ($this->purchaseItems()->exists() || $this->productionItems()->exists() || $this->stockOpnames()->exists()) {
+            return "Bahan baku {$this->name} masih dipakai di transaksi atau stok opname, jadi tidak dapat dihapus.";
+        }
+
+        return null;
+    }
 }

@@ -192,6 +192,10 @@
                                 </div>
                             </template>
                         </div>
+                        @error('details')<p class="mt-3 text-sm text-red-500">{{ $message }}</p>@enderror
+                        @error('details.*.raw_material_id')<p class="mt-3 text-sm text-red-500">{{ $message }}</p>@enderror
+                        @error('details.*.quantity')<p class="mt-3 text-sm text-red-500">{{ $message }}</p>@enderror
+                        @error('details.*.unit_price')<p class="mt-3 text-sm text-red-500">{{ $message }}</p>@enderror
                     </div>
                 </div>
 
