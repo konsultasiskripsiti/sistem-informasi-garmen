@@ -12,19 +12,39 @@
     </x-slot>
 
     @php
-        $productsData = $products->map(fn ($product) => [
-            'id' => (string) $product->id,
-            'name' => $product->name,
-            'size' => $product->size,
-            'unit' => $product->unit,
-            'materials' => $product->rawMaterials->map(fn ($rawMaterial) => [
-                'id' => (string) $rawMaterial->id,
-                'name' => $rawMaterial->name,
-                'unit' => $rawMaterial->unit,
-                'bom_quantity' => (float) $rawMaterial->pivot->quantity,
-                'stock' => (float) $rawMaterial->quantity,
-            ])->values(),
-        ])->values();
+        // Bahan yang dipakai produksi ini akan dikembalikan saat disimpan, jadi
+        // dihitung sebagai stok tersedia.
+        $usedByThisProduction = $production->items
+            ->mapWithKeys(fn ($item) => [$item->raw_material_id => (float) $item->quantity_used]);
+        $availableStock = fn ($rawMaterial) => (float) $rawMaterial->quantity + ($usedByThisProduction[$rawMaterial->id] ?? 0);
+
+        $productsData = $products->map(function ($product) use ($production, $availableStock) {
+            // Product yang sama memakai resep yang tercatat di transaksi ini
+            // (sama seperti di server), bukan resep master yang mungkin sudah berubah.
+            $materials = (int) $product->id === (int) $production->product_id &&$production->items->isNotEmpty()
+                ? $production->items->map(fn ($item) => [
+                    'id' => (string) $item->raw_material_id,
+                    'name' => $item->rawMaterial->name,
+                    'unit' => $item->rawMaterial->unit,
+                    'bom_quantity' => (float) $item->quantity_used / max((int) $production->production_quantity, 1),
+                    'stock' => $availableStock($item->rawMaterial),
+                ])
+                : $product->rawMaterials->map(fn ($rawMaterial) => [
+                    'id' => (string) $rawMaterial->id,
+                    'name' => $rawMaterial->name,
+                    'unit' => $rawMaterial->unit,
+                    'bom_quantity' => (float) $rawMaterial->pivot->quantity,
+                    'stock' => $availableStock($rawMaterial),
+                ]);
+
+            return [
+                'id' => (string) $product->id,
+                'name' => $product->name,
+                'size' => $product->size,
+                'unit' => $product->unit,
+                'materials' => $materials->values(),
+            ];
+        })->values();
     @endphp
 
     <div

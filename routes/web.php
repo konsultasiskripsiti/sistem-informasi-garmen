@@ -49,11 +49,18 @@ Route::get('/dashboard', function (Request $request) {
     $dateFrom = (string) $request->string('date_from', now()->startOfMonth()->toDateString());
     $dateTo = (string) $request->string('date_to', now()->endOfMonth()->toDateString());
 
-    if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom)) {
+    // Format harus Y-m-d dan tanggalnya harus benar-benar ada (mis. 2026-13-45 ditolak).
+    $isValidDate = function (string $date): bool {
+        $parsed = \DateTime::createFromFormat('!Y-m-d', $date);
+
+        return $parsed !== false && $parsed->format('Y-m-d') === $date;
+    };
+
+    if (! $isValidDate($dateFrom)) {
         $dateFrom = now()->startOfMonth()->toDateString();
     }
 
-    if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
+    if (! $isValidDate($dateTo)) {
         $dateTo = now()->endOfMonth()->toDateString();
     }
 
@@ -151,15 +158,48 @@ Route::middleware('auth')->group(function () {
         ]);
     };
 
-    $buildProductionItems = function (Product $product, int $productionQuantity) {
+    // Resep product dari master data: [raw_material_id => pemakaian per unit].
+    $productRecipe = function (Product $product) {
         if ($product->rawMaterials->isEmpty()) {
             throw ValidationException::withMessages([
                 'product_id' => 'Product ini belum memiliki detail bahan baku di master data.',
             ]);
         }
 
-        $items = $product->rawMaterials->map(function (RawMaterial $rawMaterial) use ($productionQuantity) {
-            $quantityUsed = round((float) $rawMaterial->pivot->quantity * $productionQuantity, 2);
+        return $product->rawMaterials->mapWithKeys(fn (RawMaterial $rawMaterial) => [
+            $rawMaterial->id => (float) $rawMaterial->pivot->quantity,
+        ]);
+    };
+
+    // Resep yang tercatat di transaksi produksi lama, supaya mengedit produksi
+    // tidak diam-diam memakai resep master yang mungkin sudah berubah.
+    $productionRecipe = function (Production $production) {
+        $quantity = max((int) $production->production_quantity, 1);
+
+        return $production->items->mapWithKeys(fn ($item) => [
+            $item->raw_material_id => (float) $item->quantity_used / $quantity,
+        ]);
+    };
+
+    // Harus dipanggil di dalam DB::transaction: baris bahan baku dikunci supaya dua
+    // transaksi yang berjalan bersamaan tidak memakai stok yang sama.
+    $buildProductionItems = function ($recipe, int $productionQuantity) {
+        $rawMaterials = RawMaterial::query()
+            ->whereKey($recipe->keys()->all())
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('id');
+
+        $items = $recipe->map(function (float $perUnit, int $rawMaterialId) use ($rawMaterials, $productionQuantity) {
+            $rawMaterial = $rawMaterials->get($rawMaterialId);
+
+            if (! $rawMaterial) {
+                throw ValidationException::withMessages([
+                    'product_id' => 'Salah satu bahan baku di resep product ini sudah tidak ada.',
+                ]);
+            }
+
+            $quantityUsed = round($perUnit * $productionQuantity, 2);
             $stockBefore = round((float) $rawMaterial->quantity, 2);
             $stockAfter = round($stockBefore - $quantityUsed, 2);
 
@@ -171,7 +211,7 @@ Route::middleware('auth')->group(function () {
                 'stock_before' => $stockBefore,
                 'stock_after' => $stockAfter,
             ];
-        });
+        })->values();
 
         $insufficientItem = $items->first(fn (array $item) => $item['stock_after'] < 0);
 
@@ -184,14 +224,18 @@ Route::middleware('auth')->group(function () {
         return $items;
     };
 
-    $buildSaleItems = function (array $details) {
+    // Harus dipanggil di dalam DB::transaction (baris product dikunci). $lockedPrices
+    // berisi [product_id => harga] dari transaksi lama: product yang sudah ada di
+    // penjualan tetap memakai harga saat transaksi, bukan harga master terbaru.
+    $buildSaleItems = function (array $details, array $lockedPrices = []) {
         $productIds = collect($details)->pluck('product_id')->map(fn ($id) => (int) $id);
         $products = Product::query()
             ->whereIn('id', $productIds)
+            ->lockForUpdate()
             ->get()
             ->keyBy('id');
 
-        $items = collect($details)->map(function (array $detail) use ($products) {
+        $items = collect($details)->map(function (array $detail) use ($products, $lockedPrices) {
             $product = $products->get((int) $detail['product_id']);
 
             if (! $product) {
@@ -201,7 +245,7 @@ Route::middleware('auth')->group(function () {
             }
 
             $quantity = (int) $detail['quantity'];
-            $unitPrice = (int) $product->unit_price;
+            $unitPrice = (int) ($lockedPrices[$product->id] ?? $product->unit_price);
             $stockAfter = (int) $product->stock_quantity - $quantity;
 
             return [
@@ -225,6 +269,75 @@ Route::middleware('auth')->group(function () {
         return $items;
     };
 
+    // Ubah stok bahan baku sekaligus: [raw_material_id => selisih (+/-)]. Harus
+    // dipanggil di dalam DB::transaction. Kalau ada stok yang akan jadi minus
+    // (bahan sudah terpakai produksi), tidak ada yang diubah dan pesan error
+    // dikembalikan; kalau berhasil, hasilnya null.
+    $applyRawMaterialChanges = function (array $changes): ?string {
+        $changes = collect($changes)
+            ->map(fn ($change) => round((float) $change, 2))
+            ->reject(fn (float $change) => $change == 0);
+
+        if ($changes->isEmpty()) {
+            return null;
+        }
+
+        $rawMaterials = RawMaterial::query()
+            ->whereKey($changes->keys()->all())
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('id');
+
+        foreach ($changes as $rawMaterialId => $change) {
+            $rawMaterial = $rawMaterials->get($rawMaterialId);
+
+            if ($rawMaterial && round((float) $rawMaterial->quantity + $change, 2) < 0) {
+                $stock = number_format((float) $rawMaterial->quantity, 2, ',', '.');
+
+                return "Stok {$rawMaterial->name} saat ini tinggal {$stock} {$rawMaterial->unit} karena sebagian sudah terpakai, jadi pembelian ini tidak bisa dikurangi atau dihapus. Sesuaikan transaksi produksinya lebih dulu.";
+            }
+        }
+
+        foreach ($changes as $rawMaterialId => $change) {
+            $query = RawMaterial::query()->whereKey($rawMaterialId);
+            $change > 0 ? $query->increment('quantity', $change) : $query->decrement('quantity', abs($change));
+        }
+
+        return null;
+    };
+
+    // Selisih stok bahan baku dari item pembelian: [raw_material_id => total qty].
+    $purchaseQuantities = fn ($items) => collect($items)
+        ->groupBy('raw_material_id')
+        ->map(fn ($group) => $group->sum(fn ($item) => (float) $item['quantity']))
+        ->all();
+
+    // Hapus banyak data master sekaligus. Data yang masih dipakai transaksi
+    // (lihat deletionBlockedReason() di model) dilewati, bukan ikut dihapus.
+    $bulkDelete = function ($models, string $route, string $successMessage) {
+        $blockedReasons = [];
+
+        foreach ($models as $model) {
+            $reason = $model->deletionBlockedReason();
+
+            if ($reason !== null) {
+                $blockedReasons[] = $reason;
+
+                continue;
+            }
+
+            $model->delete();
+        }
+
+        $redirect = redirect()->route($route);
+
+        if ($blockedReasons === []) {
+            return $redirect->with('status', $successMessage);
+        }
+
+        return $redirect->with('error', count($blockedReasons).' data tidak dihapus. '.implode(' ', $blockedReasons));
+    };
+
     Route::get('/profile', [ProfileController::class, 'edit'])->name('profile.edit');
     Route::patch('/profile', [ProfileController::class, 'update'])->name('profile.update');
     Route::delete('/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
@@ -232,7 +345,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/users', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'name');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['name', 'email'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -317,6 +430,12 @@ Route::middleware('auth')->group(function () {
             'email' => $validated['email'],
         ];
 
+        if (! in_array('owner', $validated['roles'] ?? [], true) && $user->isLastOwner()) {
+            throw ValidationException::withMessages([
+                'roles' => "Role owner tidak dapat dicabut dari {$user->name} karena user ini satu-satunya owner.",
+            ]);
+        }
+
         if (! empty($validated['password'])) {
             $payload['password'] = Hash::make($validated['password']);
         }
@@ -334,7 +453,13 @@ Route::middleware('auth')->group(function () {
         if (auth()->id() === $user->id) {
             return redirect()
                 ->route('users.index')
-                ->with('status', 'You cannot delete the currently logged-in user.');
+                ->with('error', 'You cannot delete the currently logged-in user.');
+        }
+
+        if ($reason = $user->deletionBlockedReason()) {
+            return redirect()
+                ->route('users.index')
+                ->with('error', $reason);
         }
 
         $user->delete();
@@ -344,7 +469,7 @@ Route::middleware('auth')->group(function () {
             ->with('status', 'User deleted successfully.');
     })->middleware('can:users.view')->name('users.destroy');
 
-    Route::delete('/users', function (Request $request) {
+    Route::delete('/users', function (Request $request) use ($bulkDelete) {
         $validated = $request->validate([
             'user_ids' => ['required', 'array', 'min:1'],
             'user_ids.*' => ['integer', 'exists:users,id'],
@@ -354,11 +479,11 @@ Route::middleware('auth')->group(function () {
             ->reject(fn ($id) => (int) $id === auth()->id())
             ->values();
 
-        User::whereIn('id', $ids)->delete();
-
-        return redirect()
-            ->route('users.index')
-            ->with('status', 'Selected users deleted successfully.');
+        return $bulkDelete(
+            User::whereIn('id', $ids)->get(),
+            'users.index',
+            'Selected users deleted successfully.'
+        );
     })->middleware('can:users.view')->name('users.bulk-destroy');
 
     Route::post('/notifications/read-all', function () {
@@ -372,7 +497,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/suppliers', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'supplier_code');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['supplier_code', 'name', 'person_in_charge', 'phone_number', 'is_active'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -461,6 +586,12 @@ Route::middleware('auth')->group(function () {
     })->middleware('can:suppliers.view')->name('suppliers.update');
 
     Route::delete('/suppliers/{supplier}', function (Supplier $supplier) {
+        if ($reason = $supplier->deletionBlockedReason()) {
+            return redirect()
+                ->route('suppliers.index')
+                ->with('error', $reason);
+        }
+
         $supplier->delete();
 
         return redirect()
@@ -468,22 +599,22 @@ Route::middleware('auth')->group(function () {
             ->with('status', 'Supplier deleted successfully.');
     })->middleware('can:suppliers.view')->name('suppliers.destroy');
 
-    Route::delete('/suppliers', function (Request $request) {
+    Route::delete('/suppliers', function (Request $request) use ($bulkDelete) {
         $validated = $request->validate([
             'supplier_ids' => ['required', 'array', 'min:1'],
             'supplier_ids.*' => ['integer', 'exists:suppliers,id'],
         ]);
 
-        Supplier::whereIn('id', $validated['supplier_ids'])->delete();
-
-        return redirect()
-            ->route('suppliers.index')
-            ->with('status', 'Selected suppliers deleted successfully.');
+        return $bulkDelete(
+            Supplier::whereIn('id', $validated['supplier_ids'])->get(),
+            'suppliers.index',
+            'Selected suppliers deleted successfully.'
+        );
     })->middleware('can:suppliers.view')->name('suppliers.bulk-destroy');
     Route::get('/raw-materials', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'raw_material_code');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['raw_material_code', 'name', 'quantity', 'unit'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -570,6 +701,12 @@ Route::middleware('auth')->group(function () {
     })->middleware('can:raw-materials.view')->name('raw-materials.update');
 
     Route::delete('/raw-materials/{rawMaterial}', function (RawMaterial $rawMaterial) {
+        if ($reason = $rawMaterial->deletionBlockedReason()) {
+            return redirect()
+                ->route('raw-materials.index')
+                ->with('error', $reason);
+        }
+
         $rawMaterial->delete();
 
         return redirect()
@@ -577,22 +714,22 @@ Route::middleware('auth')->group(function () {
             ->with('status', 'Raw material deleted successfully.');
     })->middleware('can:raw-materials.view')->name('raw-materials.destroy');
 
-    Route::delete('/raw-materials', function (Request $request) {
+    Route::delete('/raw-materials', function (Request $request) use ($bulkDelete) {
         $validated = $request->validate([
             'raw_material_ids' => ['required', 'array', 'min:1'],
             'raw_material_ids.*' => ['integer', 'exists:raw_materials,id'],
         ]);
 
-        RawMaterial::whereIn('id', $validated['raw_material_ids'])->delete();
-
-        return redirect()
-            ->route('raw-materials.index')
-            ->with('status', 'Selected raw materials deleted successfully.');
+        return $bulkDelete(
+            RawMaterial::whereIn('id', $validated['raw_material_ids'])->get(),
+            'raw-materials.index',
+            'Selected raw materials deleted successfully.'
+        );
     })->middleware('can:raw-materials.view')->name('raw-materials.bulk-destroy');
     Route::get('/products', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'name');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['name', 'size', 'unit', 'unit_price'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -703,6 +840,12 @@ Route::middleware('auth')->group(function () {
     })->middleware('can:products.view')->name('products.update');
 
     Route::delete('/products/{product}', function (Product $product) {
+        if ($reason = $product->deletionBlockedReason()) {
+            return redirect()
+                ->route('products.index')
+                ->with('error', $reason);
+        }
+
         $product->delete();
 
         return redirect()
@@ -710,22 +853,22 @@ Route::middleware('auth')->group(function () {
             ->with('status', 'Product deleted successfully.');
     })->middleware('can:products.view')->name('products.destroy');
 
-    Route::delete('/products', function (Request $request) {
+    Route::delete('/products', function (Request $request) use ($bulkDelete) {
         $validated = $request->validate([
             'product_ids' => ['required', 'array', 'min:1'],
             'product_ids.*' => ['integer', 'exists:products,id'],
         ]);
 
-        Product::whereIn('id', $validated['product_ids'])->delete();
-
-        return redirect()
-            ->route('products.index')
-            ->with('status', 'Selected products deleted successfully.');
+        return $bulkDelete(
+            Product::whereIn('id', $validated['product_ids'])->get(),
+            'products.index',
+            'Selected products deleted successfully.'
+        );
     })->middleware('can:products.view')->name('products.bulk-destroy');
     Route::get('/purchases', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'purchase_date');
-        $direction = $request->string('direction', 'desc') === 'asc' ? 'asc' : 'desc';
+        $direction = $request->input('direction') === 'asc' ? 'asc' : 'desc';
         $sortableColumns = ['purchase_date', 'total_amount'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -821,13 +964,17 @@ Route::middleware('auth')->group(function () {
 
         return view('admin.purchases.edit', [
             'purchase' => $purchase,
-            'suppliers' => Supplier::query()->where('is_active', true)->orderBy('name')->get(),
+            // Supplier pembelian ini tetap ditampilkan walaupun sudah dinonaktifkan.
+            'suppliers' => Supplier::query()
+                ->where(fn ($query) => $query->where('is_active', true)->orWhere('id', $purchase->supplier_id))
+                ->orderBy('name')
+                ->get(),
             'users' => User::query()->orderBy('name')->get(),
             'rawMaterials' => RawMaterial::query()->orderBy('name')->get(),
         ]);
     })->middleware('can:purchases.view')->name('purchases.edit');
 
-    Route::patch('/purchases/{purchase}', function (Request $request, Purchase $purchase) {
+    Route::patch('/purchases/{purchase}', function (Request $request, Purchase $purchase) use ($applyRawMaterialChanges, $purchaseQuantities) {
         $validated = $request->validate([
             'purchase_date' => ['required', 'date'],
             'supplier_id' => ['required', 'integer', 'exists:suppliers,id'],
@@ -839,16 +986,8 @@ Route::middleware('auth')->group(function () {
             'details.*.unit_price' => ['required', 'integer', 'min:0'],
         ]);
 
-        DB::transaction(function () use ($validated, $purchase) {
+        DB::transaction(function () use ($validated, $purchase, $applyRawMaterialChanges, $purchaseQuantities) {
             $purchase->load('items');
-
-            foreach ($purchase->items as $existingItem) {
-                RawMaterial::query()
-                    ->whereKey($existingItem->raw_material_id)
-                    ->decrement('quantity', (float) $existingItem->quantity);
-            }
-
-            $purchase->items()->delete();
 
             $items = collect($validated['details'])->map(function (array $detail) {
                 $quantity = round((float) $detail['quantity'], 2);
@@ -862,6 +1001,17 @@ Route::middleware('auth')->group(function () {
                 ];
             });
 
+            // Selisih stok = qty baru - qty lama, per bahan baku.
+            $changes = $purchaseQuantities($items);
+
+            foreach ($purchaseQuantities($purchase->items) as $rawMaterialId => $oldQuantity) {
+                $changes[$rawMaterialId] = ($changes[$rawMaterialId] ?? 0) - $oldQuantity;
+            }
+
+            if ($error = $applyRawMaterialChanges($changes)) {
+                throw ValidationException::withMessages(['details' => $error]);
+            }
+
             $purchase->update([
                 'purchase_date' => $validated['purchase_date'],
                 'supplier_id' => $validated['supplier_id'],
@@ -870,13 +1020,8 @@ Route::middleware('auth')->group(function () {
                 'total_amount' => $items->sum('total_price'),
             ]);
 
+            $purchase->items()->delete();
             $purchase->items()->createMany($items->all());
-
-            foreach ($items as $item) {
-                RawMaterial::query()
-                    ->whereKey($item['raw_material_id'])
-                    ->increment('quantity', $item['quantity']);
-            }
         });
 
         return redirect()
@@ -884,18 +1029,26 @@ Route::middleware('auth')->group(function () {
             ->with('status', 'Purchase updated successfully.');
     })->middleware('can:purchases.view')->name('purchases.update');
 
-    Route::delete('/purchases/{purchase}', function (Purchase $purchase) {
-        DB::transaction(function () use ($purchase) {
+    Route::delete('/purchases/{purchase}', function (Purchase $purchase) use ($applyRawMaterialChanges, $purchaseQuantities) {
+        $error = DB::transaction(function () use ($purchase, $applyRawMaterialChanges, $purchaseQuantities) {
             $purchase->load('items');
 
-            foreach ($purchase->items as $item) {
-                RawMaterial::query()
-                    ->whereKey($item->raw_material_id)
-                    ->decrement('quantity', (float) $item->quantity);
+            $changes = array_map(fn ($quantity) => -$quantity, $purchaseQuantities($purchase->items));
+
+            if ($error = $applyRawMaterialChanges($changes)) {
+                return $error;
             }
 
             $purchase->delete();
+
+            return null;
         });
+
+        if ($error) {
+            return redirect()
+                ->route('purchases.index')
+                ->with('error', $error);
+        }
 
         return redirect()
             ->route('purchases.index')
@@ -904,7 +1057,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/productions', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'production_date');
-        $direction = $request->string('direction', 'desc') === 'asc' ? 'asc' : 'desc';
+        $direction = $request->input('direction') === 'asc' ? 'asc' : 'desc';
         $sortableColumns = ['production_date', 'production_quantity'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -937,7 +1090,7 @@ Route::middleware('auth')->group(function () {
         ]);
     })->middleware('can:productions.view')->name('productions.create');
 
-    Route::post('/productions', function (Request $request) use ($buildProductionItems) {
+    Route::post('/productions', function (Request $request) use ($productRecipe, $buildProductionItems) {
         $validated = $request->validate([
             'production_date' => ['required', 'date'],
             'product_id' => ['required', 'integer', 'exists:products,id'],
@@ -950,9 +1103,12 @@ Route::middleware('auth')->group(function () {
             ->findOrFail($validated['product_id']);
 
         $productionQuantity = (int) $validated['production_quantity'];
-        $items = $buildProductionItems($product, $productionQuantity);
+        $recipe = $productRecipe($product);
 
-        DB::transaction(function () use ($validated, $product, $productionQuantity, $items) {
+        DB::transaction(function () use ($validated, $product, $productionQuantity, $recipe, $buildProductionItems) {
+            // Cek stok di dalam transaksi (dengan lock) supaya tidak bentrok dengan transaksi lain.
+            $items = $buildProductionItems($recipe, $productionQuantity);
+
             $production = Production::create([
                 'production_date' => $validated['production_date'],
                 'product_id' => $product->id,
@@ -989,7 +1145,7 @@ Route::middleware('auth')->group(function () {
         ]);
     })->middleware('can:productions.view')->name('productions.edit');
 
-    Route::patch('/productions/{production}', function (Request $request, Production $production) use ($buildProductionItems) {
+    Route::patch('/productions/{production}', function (Request $request, Production $production) use ($productRecipe, $productionRecipe, $buildProductionItems) {
         $validated = $request->validate([
             'production_date' => ['required', 'date'],
             'product_id' => ['required', 'integer', 'exists:products,id'],
@@ -997,16 +1153,21 @@ Route::middleware('auth')->group(function () {
             'notes' => ['nullable', 'string'],
         ]);
 
-        DB::transaction(function () use ($validated, $production, $buildProductionItems) {
-            $production->load(['product', 'items.rawMaterial']);
+        DB::transaction(function () use ($validated, $production, $productRecipe, $productionRecipe, $buildProductionItems) {
+            $production->load('items');
 
-            if ((int) $production->product->stock_quantity < (int) $production->production_quantity) {
+            $oldProduct = Product::query()
+                ->whereKey($production->product_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ((int) $oldProduct->stock_quantity < (int) $production->production_quantity) {
                 throw ValidationException::withMessages([
                     'production_quantity' => 'Stok product saat ini tidak cukup untuk membatalkan transaksi produksi lama.',
                 ]);
             }
 
-            $production->product->decrement('stock_quantity', (int) $production->production_quantity);
+            $oldProduct->decrement('stock_quantity', (int) $production->production_quantity);
 
             foreach ($production->items as $existingItem) {
                 RawMaterial::query()
@@ -1018,8 +1179,14 @@ Route::middleware('auth')->group(function () {
                 ->with('rawMaterials')
                 ->findOrFail($validated['product_id']);
 
+            // Product sama: pakai resep yang tercatat di transaksi ini. Product
+            // diganti: pakai resep master product yang baru.
+            $recipe = (int) $newProduct->id === (int) $production->product_id && $production->items->isNotEmpty()
+                ? $productionRecipe($production)
+                : $productRecipe($newProduct);
+
             $productionQuantity = (int) $validated['production_quantity'];
-            $items = $buildProductionItems($newProduct, $productionQuantity);
+            $items = $buildProductionItems($recipe, $productionQuantity);
 
             $production->update([
                 'production_date' => $validated['production_date'],
@@ -1060,13 +1227,16 @@ Route::middleware('auth')->group(function () {
     })->middleware('can:productions.view')->name('productions.show');
 
     Route::delete('/productions/{production}', function (Production $production) {
-        DB::transaction(function () use ($production) {
-            $production->load(['product', 'items']);
+        $error = DB::transaction(function () use ($production) {
+            $production->load('items');
 
-            if ((int) $production->product->stock_quantity < (int) $production->production_quantity) {
-                throw ValidationException::withMessages([
-                    'production' => 'Stok product saat ini tidak cukup untuk membatalkan transaksi produksi ini.',
-                ]);
+            $product = Product::query()
+                ->whereKey($production->product_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ((int) $product->stock_quantity < (int) $production->production_quantity) {
+                return "Stok {$product->name} ({$product->size}) saat ini tinggal {$product->stock_quantity}, tidak cukup untuk membatalkan produksi sebanyak {$production->production_quantity}. Sebagian hasil produksi sudah terjual.";
             }
 
             foreach ($production->items as $item) {
@@ -1075,9 +1245,17 @@ Route::middleware('auth')->group(function () {
                     ->increment('quantity', (float) $item->quantity_used);
             }
 
-            $production->product->decrement('stock_quantity', (int) $production->production_quantity);
+            $product->decrement('stock_quantity', (int) $production->production_quantity);
             $production->delete();
+
+            return null;
         });
+
+        if ($error) {
+            return redirect()
+                ->route('productions.index')
+                ->with('error', $error);
+        }
 
         return redirect()
             ->route('productions.index')
@@ -1086,7 +1264,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/sales', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'sale_date');
-        $direction = $request->string('direction', 'desc') === 'asc' ? 'asc' : 'desc';
+        $direction = $request->input('direction') === 'asc' ? 'asc' : 'desc';
         $sortableColumns = ['sale_date', 'invoice_number', 'total_amount'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -1134,9 +1312,10 @@ Route::middleware('auth')->group(function () {
             'details.*.quantity' => ['required', 'integer', 'min:1'],
         ]);
 
-        $items = $buildSaleItems($validated['details']);
+        DB::transaction(function () use ($validated, $buildSaleItems) {
+            // Cek stok di dalam transaksi (dengan lock) supaya tidak oversell.
+            $items = $buildSaleItems($validated['details']);
 
-        DB::transaction(function () use ($validated, $items) {
             $sale = Sale::create([
                 'invoice_number' => $validated['invoice_number'],
                 'sale_date' => $validated['sale_date'],
@@ -1193,7 +1372,12 @@ Route::middleware('auth')->group(function () {
         ]);
 
         DB::transaction(function () use ($validated, $sale, $buildSaleItems) {
-            $sale->load('items.product');
+            $sale->load('items');
+
+            // Harga product yang sudah ada di penjualan ini tetap harga saat transaksi.
+            $lockedPrices = $sale->items
+                ->mapWithKeys(fn ($item) => [$item->product_id => (int) $item->unit_price])
+                ->all();
 
             foreach ($sale->items as $existingItem) {
                 Product::query()
@@ -1201,7 +1385,7 @@ Route::middleware('auth')->group(function () {
                     ->increment('stock_quantity', (int) $existingItem->quantity);
             }
 
-            $items = $buildSaleItems($validated['details']);
+            $items = $buildSaleItems($validated['details'], $lockedPrices);
 
             $sale->update([
                 'invoice_number' => $validated['invoice_number'],
@@ -1493,7 +1677,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/user-roles', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'name');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['name', 'guard_name'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -1571,6 +1755,15 @@ Route::middleware('auth')->group(function () {
             ]);
         }
 
+        // Owner harus selalu bisa membuka semua menu, supaya tidak ada yang terkunci.
+        $missingCorePermissions = array_diff(User::CORE_PERMISSIONS, $validated['permissions'] ?? []);
+
+        if ($role->name === 'owner' && $missingCorePermissions !== []) {
+            throw ValidationException::withMessages([
+                'permissions' => 'Role owner harus selalu memiliki semua permission inti: '.implode(', ', $missingCorePermissions).'.',
+            ]);
+        }
+
         $role->update([
             'name' => $validated['name'],
         ]);
@@ -1617,7 +1810,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/user-permissions', function (Request $request) {
         $search = trim((string) $request->string('search'));
         $sort = (string) $request->string('sort', 'name');
-        $direction = $request->string('direction', 'asc') === 'desc' ? 'desc' : 'asc';
+        $direction = $request->input('direction') === 'desc' ? 'desc' : 'asc';
         $sortableColumns = ['name', 'guard_name'];
 
         if (! in_array($sort, $sortableColumns, true)) {
@@ -1678,6 +1871,12 @@ Route::middleware('auth')->group(function () {
             'name' => ['required', 'string', 'max:255', 'unique:permissions,name,'.$permission->id],
         ]);
 
+        if (in_array($permission->name, User::CORE_PERMISSIONS, true) && $validated['name'] !== $permission->name) {
+            throw ValidationException::withMessages([
+                'name' => "Permission {$permission->name} dipakai langsung oleh aplikasi, jadi namanya tidak dapat diubah.",
+            ]);
+        }
+
         $permission->update([
             'name' => $validated['name'],
         ]);
@@ -1689,6 +1888,12 @@ Route::middleware('auth')->group(function () {
     })->middleware('can:permissions.view')->name('permissions.update');
 
     Route::delete('/user-permissions/{permission}', function (Permission $permission) {
+        if (in_array($permission->name, User::CORE_PERMISSIONS, true)) {
+            return redirect()
+                ->route('permissions.index')
+                ->with('error', "Permission {$permission->name} dipakai langsung oleh aplikasi, jadi tidak dapat dihapus.");
+        }
+
         $permission->delete();
         app(PermissionRegistrar::class)->forgetCachedPermissions();
 
@@ -1703,12 +1908,20 @@ Route::middleware('auth')->group(function () {
             'permission_ids.*' => ['integer', 'exists:permissions,id'],
         ]);
 
-        Permission::whereIn('id', $validated['permission_ids'])->delete();
+        $permissions = Permission::whereIn('id', $validated['permission_ids'])->get();
+        [$corePermissions, $deletablePermissions] = $permissions
+            ->partition(fn (Permission $permission) => in_array($permission->name, User::CORE_PERMISSIONS, true));
+
+        Permission::whereIn('id', $deletablePermissions->modelKeys())->delete();
         app(PermissionRegistrar::class)->forgetCachedPermissions();
 
-        return redirect()
-            ->route('permissions.index')
-            ->with('status', 'Selected permissions deleted successfully.');
+        $redirect = redirect()->route('permissions.index');
+
+        if ($corePermissions->isNotEmpty()) {
+            return $redirect->with('error', 'Permission inti tidak dihapus karena dipakai langsung oleh aplikasi: '.$corePermissions->pluck('name')->implode(', ').'.');
+        }
+
+        return $redirect->with('status', 'Selected permissions deleted successfully.');
     })->middleware('can:permissions.view')->name('permissions.bulk-destroy');
 });
 

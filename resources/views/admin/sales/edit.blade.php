@@ -12,12 +12,15 @@
     </x-slot>
 
     @php
+        // Product yang sudah ada di penjualan ini memakai harga saat transaksi, dan
+        // qty-nya dihitung sebagai stok tersedia (akan dikembalikan saat disimpan).
+        $saleItemsByProduct = $sale->items->keyBy('product_id');
         $productsData = $products->map(fn ($product) => [
             'id' => (string) $product->id,
             'name' => $product->name,
             'size' => $product->size,
-            'unit_price' => (int) $product->unit_price,
-            'stock_quantity' => (int) $product->stock_quantity,
+            'unit_price' => (int) ($saleItemsByProduct->get($product->id)?->unit_price ?? $product->unit_price),
+            'stock_quantity' => (int) $product->stock_quantity + (int) ($saleItemsByProduct->get($product->id)?->quantity ?? 0),
         ])->values();
         $existingDetails = $sale->items->map(fn ($item) => [
             'product_id' => (string) $item->product_id,

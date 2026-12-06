@@ -116,13 +116,17 @@ class ReportBuilder
                 'Total Nilai' => 'Rp'.number_format($rows->sum('total_price'), 0, ',', '.'),
             ];
         } elseif ($reportType === 'raw-material-stocks') {
-            $rawMaterials = RawMaterial::query()->orderBy('raw_material_code')->get();
-
-            $rows = $rawMaterials->map(function (RawMaterial $rawMaterial) use ($applyDateRange) {
-                $lastOpname = $applyDateRange($rawMaterial->stockOpnames(), 'opname_date')
+            // Opname terakhir per bahan baku diambil sekaligus (bukan satu query per baris).
+            $rawMaterials = RawMaterial::query()
+                ->with(['stockOpnames' => fn ($query) => $applyDateRange($query, 'opname_date')
                     ->latest('opname_date')
                     ->latest()
-                    ->first();
+                    ->limit(1)])
+                ->orderBy('raw_material_code')
+                ->get();
+
+            $rows = $rawMaterials->map(function (RawMaterial $rawMaterial) {
+                $lastOpname = $rawMaterial->stockOpnames->first();
 
                 return [
                     'code' => $rawMaterial->raw_material_code,
@@ -140,13 +144,18 @@ class ReportBuilder
                 'Pernah Opname' => $rows->filter(fn ($row) => $row['last_opname_date'] !== '-')->count(),
             ];
         } elseif ($reportType === 'product-stocks') {
-            $products = Product::query()->orderBy('name')->orderBy('size')->get();
-
-            $rows = $products->map(function (Product $product) use ($applyDateRange) {
-                $lastOpname = $applyDateRange($product->stockOpnames(), 'opname_date')
+            // Opname terakhir per product diambil sekaligus (bukan satu query per baris).
+            $products = Product::query()
+                ->with(['stockOpnames' => fn ($query) => $applyDateRange($query, 'opname_date')
                     ->latest('opname_date')
                     ->latest()
-                    ->first();
+                    ->limit(1)])
+                ->orderBy('name')
+                ->orderBy('size')
+                ->get();
+
+            $rows = $products->map(function (Product $product) {
+                $lastOpname = $product->stockOpnames->first();
 
                 return [
                     'name' => $product->name,

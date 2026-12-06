@@ -37,6 +37,12 @@
                         </label>
                     @endforeach
                 </div>
+                @if ($role->name === 'owner')
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Role owner harus selalu memiliki semua permission inti supaya tidak ada yang terkunci dari aplikasi.</p>
+                @endif
+                @error('permissions')
+                    <p class="mt-2 text-sm text-red-500">{{ $message }}</p>
+                @enderror
             </div>
 
             <div class="flex items-center justify-end gap-3">

@@ -50,4 +50,16 @@ class Product extends Model
     {
         return $this->hasMany(ProductStockOpname::class);
     }
+
+    /**
+     * Alasan product ini tidak boleh dihapus, atau null kalau boleh.
+     */
+    public function deletionBlockedReason(): ?string
+    {
+        if ($this->productions()->exists() || $this->saleItems()->exists() || $this->stockOpnames()->exists()) {
+            return "Product {$this->name} ({$this->size}) masih dipakai di transaksi atau stok opname, jadi tidak dapat dihapus.";
+        }
+
+        return null;
+    }
 }

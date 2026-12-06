@@ -48,6 +48,11 @@ class ProfileController extends Controller
 
         $user = $request->user();
 
+        if ($reason = $user->deletionBlockedReason()) {
+            return Redirect::route('profile.edit')
+                ->withErrors(['password' => $reason], 'userDeletion');
+        }
+
         Auth::logout();
 
         $user->delete();
